@@ -7,7 +7,7 @@ import struct
 
 from aiohttp import web, WSMsgType
 
-ODA_KISI = 5        # oda basina gercek oyuncu (kuran dahil)
+ODA_KISI = 6        # oda basina gercek oyuncu (kuran dahil)
 ODA_SINIR = 50      # ayni anda en fazla oda
 KUYRUK_SINIR = 600  # bu kadar paket biriken (cok yavas) baglanti kapatilir
 
@@ -47,7 +47,9 @@ class Uye:
 
 
 class Oda:
-    def __init__(self, surum, kuran):
+    def __init__(self, surum, kuran, acik=False, boy="1"):
+        self.acik = acik  # hizli oyna: kodsuz katilima acik mi
+        self.boy = boy
         self.surum = surum
         self.uyeler = {1: kuran}
         self.sonraki = 2
@@ -63,6 +65,15 @@ def yeni_kod():
 async def ana_sayfa(request):
     kisi = sum(len(o.uyeler) for o in odalar.values())
     return web.Response(text="Sunucu acik. Oda: %d  Kisi: %d\n" % (len(odalar), kisi))
+
+
+async def bul(request):
+    surum = request.query.get("surum", "")
+    boy = request.query.get("boy", "1")
+    uygun = [(len(o.uyeler), k) for k, o in odalar.items()
+             if o.acik and o.surum == surum and o.boy == boy and len(o.uyeler) < ODA_KISI]
+    # En dolu oda once: oyuncular dagilmasin
+    return web.json_response({"kod": max(uygun)[1] if uygun else ""})
 
 
 async def baglanti(request):
@@ -95,7 +106,7 @@ async def baglanti(request):
     if mod == "kur":
         kod = yeni_kod()
         no = 1
-        oda = Oda(surum, uye)
+        oda = Oda(surum, uye, request.query.get("acik") == "1", request.query.get("boy", "1"))
         odalar[kod] = oda
     else:
         no = oda.sonraki
@@ -108,6 +119,10 @@ async def baglanti(request):
 
     try:
         async for msj in ws:
+            if msj.type == WSMsgType.TEXT:
+                if no == 1 and msj.data == "kapat":
+                    oda.acik = False  # mac basladi
+                continue
             if msj.type != WSMsgType.BINARY or len(msj.data) < 4:
                 continue
             # Ilk 4 bayt: gelen pakette hedef, giden pakette gonderen
@@ -138,6 +153,7 @@ async def baglanti(request):
 app = web.Application()
 app.router.add_get("/", ana_sayfa)
 app.router.add_get("/ws", baglanti)
+app.router.add_get("/bul", bul)
 
 if __name__ == "__main__":
     web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
