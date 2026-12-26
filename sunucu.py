@@ -4,6 +4,7 @@ import asyncio
 import os
 import random
 import struct
+import time
 
 from aiohttp import web, WSMsgType
 
@@ -12,11 +13,27 @@ ODA_SINIR = 50      # ayni anda en fazla oda
 KUYRUK_SINIR = 600  # bu kadar paket biriken (cok yavas) baglanti kapatilir
 
 odalar = {}  # kod -> Oda
+toplam = {"giden": 0, "gelen": 0}  # sayac: sunucu acildigindan beri (bayt)
+bitenler = []  # son 10 odanin ozeti
+
+
+def say(oda, yon, boyut):
+    toplam[yon] += boyut
+    if oda is not None:
+        oda.sayac[yon] += boyut
+
+
+def ozet(oda):
+    dk = max(time.time() - oda.basla, 1) / 60
+    mb = oda.sayac["giden"] / 1e6
+    return "en cok %d kisi, %.1f dk, giden %.2f MB (saatte %.0f MB), gelen %.2f MB" % (
+        oda.en_cok, dk, mb, mb * 60 / dk, oda.sayac["gelen"] / 1e6)
 
 
 class Uye:
     def __init__(self, ws):
         self.ws = ws
+        self.oda = None
         self.kuyruk = asyncio.Queue()
         self.gorev = asyncio.create_task(self.yaz())
 
@@ -28,8 +45,11 @@ class Uye:
                     break
                 if isinstance(veri, str):
                     await self.ws.send_str(veri)
+                    boyut = len(veri.encode("utf-8"))
                 else:
                     await self.ws.send_bytes(veri)
+                    boyut = len(veri)
+                say(self.oda, "giden", boyut)
         except Exception:
             pass
         await self.ws.close()
@@ -53,6 +73,9 @@ class Oda:
         self.surum = surum
         self.uyeler = {1: kuran}
         self.sonraki = 2
+        self.basla = time.time()
+        self.en_cok = 1
+        self.sayac = {"giden": 0, "gelen": 0}
 
 
 def yeni_kod():
@@ -65,6 +88,13 @@ def yeni_kod():
 async def ana_sayfa(request):
     kisi = sum(len(o.uyeler) for o in odalar.values())
     return web.Response(text="Sunucu acik. Oda: %d  Kisi: %d\n" % (len(odalar), kisi))
+
+
+async def sayac(request):
+    satir = ["Toplam giden %.2f MB, gelen %.2f MB" % (toplam["giden"] / 1e6, toplam["gelen"] / 1e6)]
+    satir += ["Acik oda: " + ozet(o) for o in odalar.values()]
+    satir += ["Biten oda: " + b for b in reversed(bitenler)]
+    return web.Response(text="\n".join(satir) + "\n")
 
 
 async def bul(request):
@@ -112,6 +142,8 @@ async def baglanti(request):
         no = oda.sonraki
         oda.sonraki += 1
         oda.uyeler[no] = uye
+        oda.en_cok = max(oda.en_cok, len(oda.uyeler))
+    uye.oda = oda
     uye.gonder('{"t":"oda","kod":"%s","id":%d}' % (kod, no))
     if no != 1:
         uye.gonder('{"t":"geldi","id":1}')
@@ -119,6 +151,8 @@ async def baglanti(request):
 
     try:
         async for msj in ws:
+            if msj.type == WSMsgType.BINARY:
+                say(oda, "gelen", len(msj.data))
             if msj.type == WSMsgType.TEXT:
                 if no == 1 and msj.data == "kapat":
                     oda.acik = False  # mac basladi
@@ -143,6 +177,8 @@ async def baglanti(request):
             # Oda kuran cikti: oda kapanir
             if odalar.get(kod) is oda:
                 del odalar[kod]
+                bitenler.append(ozet(oda))
+                del bitenler[:-10]
             for u in list(oda.uyeler.values()):
                 u.kapat()
         elif 1 in oda.uyeler:
@@ -154,6 +190,7 @@ app = web.Application()
 app.router.add_get("/", ana_sayfa)
 app.router.add_get("/ws", baglanti)
 app.router.add_get("/bul", bul)
+app.router.add_get("/sayac", sayac)
 
 if __name__ == "__main__":
     web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
