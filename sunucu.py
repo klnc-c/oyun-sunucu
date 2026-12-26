@@ -34,6 +34,9 @@ class Uye:
     def __init__(self, ws):
         self.ws = ws
         self.oda = None
+        self.no = 0
+        self.lobide = False     # mactan lobiye dondu: kurucu secilmez
+        self.bekliyor = False   # devirde: telefon hazir diyene kadar paket tasinmaz
         self.kuyruk = asyncio.Queue()
         self.gorev = asyncio.create_task(self.yaz())
 
@@ -68,6 +71,7 @@ class Uye:
 
 class Oda:
     def __init__(self, surum, kuran, acik=False, boy="1"):
+        self.mac = False  # mac suruyor: kurucu cikarsa devredilir
         self.acik = acik  # hizli oyna: kodsuz katilima acik mi
         self.boy = boy
         self.surum = surum
@@ -83,6 +87,34 @@ def yeni_kod():
         kod = str(random.randint(1000, 9999))
         if kod not in odalar:
             return kod
+
+
+def devret(oda):
+    """Kurucu cikti: mactaki en eski oyuncu 1 numara olur. Uygun kimse yoksa False."""
+    adaylar = [i for i, u in oda.uyeler.items() if not u.lobide]
+    if not oda.mac or not adaylar:
+        return False
+    eski = min(adaylar)
+    yeni = oda.uyeler.pop(eski)
+    yeni.no = 1
+    oda.uyeler[1] = yeni
+    for i, u in oda.uyeler.items():
+        u.bekliyor = True
+        u.gonder('{"t":"devir","id":%d,"eski":%d}' % (i, eski))
+    return True
+
+
+def tanistir(uye):
+    """Devirden sonra hazir olan telefonlari birbirine yeniden bildirir."""
+    oda = uye.oda
+    uye.bekliyor = False
+    kurucu = oda.uyeler.get(1)
+    if kurucu is None or kurucu.bekliyor:
+        return
+    digerleri = [u for u in oda.uyeler.values() if u.no != 1 and not u.bekliyor] if uye.no == 1 else [uye]
+    for u in digerleri:
+        u.gonder('{"t":"geldi","id":1}')
+        kurucu.gonder('{"t":"geldi","id":%d}' % u.no)
 
 
 async def ana_sayfa(request):
@@ -144,6 +176,7 @@ async def baglanti(request):
         oda.uyeler[no] = uye
         oda.en_cok = max(oda.en_cok, len(oda.uyeler))
     uye.oda = oda
+    uye.no = no
     uye.gonder('{"t":"oda","kod":"%s","id":%d}' % (kod, no))
     if no != 1:
         uye.gonder('{"t":"geldi","id":1}')
@@ -154,35 +187,44 @@ async def baglanti(request):
             if msj.type == WSMsgType.BINARY:
                 say(oda, "gelen", len(msj.data))
             if msj.type == WSMsgType.TEXT:
-                if no == 1 and msj.data == "kapat":
+                if msj.data == "devam" and uye.bekliyor:
+                    tanistir(uye)
+                elif msj.data == "lobide":
+                    uye.lobide = True
+                elif uye.no == 1 and msj.data == "kapat":
                     oda.acik = False  # mac basladi
+                elif uye.no == 1 and msj.data in ("mac", "mac_bitti"):
+                    oda.mac = msj.data == "mac"
+                    for u in oda.uyeler.values():
+                        u.lobide = False
                 continue
-            if msj.type != WSMsgType.BINARY or len(msj.data) < 4:
+            if msj.type != WSMsgType.BINARY or len(msj.data) < 4 or uye.bekliyor:
                 continue
             # Ilk 4 bayt: gelen pakette hedef, giden pakette gonderen
-            paket = struct.pack("<i", no) + msj.data[4:]
-            if no == 1:
+            paket = struct.pack("<i", uye.no) + msj.data[4:]
+            if uye.no == 1:
                 hedef = struct.unpack_from("<i", msj.data)[0]
                 for i, u in list(oda.uyeler.items()):
-                    if i == 1:
+                    if i == 1 or u.bekliyor:
                         continue
                     if hedef == 0 or hedef == i or (hedef < 0 and i != -hedef):
                         u.gonder(paket)
-            elif 1 in oda.uyeler:
+            elif 1 in oda.uyeler and not oda.uyeler[1].bekliyor:
                 oda.uyeler[1].gonder(paket)
     finally:
         uye.kapat()
-        oda.uyeler.pop(no, None)
-        if no == 1:
-            # Oda kuran cikti: oda kapanir
-            if odalar.get(kod) is oda:
-                del odalar[kod]
-                bitenler.append(ozet(oda))
-                del bitenler[:-10]
-            for u in list(oda.uyeler.values()):
-                u.kapat()
+        oda.uyeler.pop(uye.no, None)
+        if uye.no == 1:
+            # Oda kuran cikti: mac suruyorsa devret, yoksa oda kapanir
+            if not devret(oda):
+                if odalar.get(kod) is oda:
+                    del odalar[kod]
+                    bitenler.append(ozet(oda))
+                    del bitenler[:-10]
+                for u in list(oda.uyeler.values()):
+                    u.kapat()
         elif 1 in oda.uyeler:
-            oda.uyeler[1].gonder('{"t":"gitti","id":%d}' % no)
+            oda.uyeler[1].gonder('{"t":"gitti","id":%d}' % uye.no)
     return ws
 
 
